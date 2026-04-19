@@ -2,64 +2,85 @@ from flask import Flask, jsonify, request
 from flask_cors import CORS
 import requests
 from datetime import datetime, timedelta
+import hashlib
+import time
 
 app = Flask(__name__)
 CORS(app)
 
-EPG_BASE = "https://epg.best/api"
+# IDs Télérama pour les chaînes françaises
+CHAINES_TELERAMA = {
+    "TF1":              "192",
+    "France 2":         "4",
+    "France 3":         "80",
+    "Canal+":           "34",
+    "France 5":         "47",
+    "M6":               "118",
+    "Arte":             "111",
+    "C8":               "445",
+    "W9":               "119",
+    "TMC":              "195",
+    "TFX":              "446",
+    "France 4":         "481",
+    "CStar":            "458",
+    "Gulli":            "482",
+    "BFM TV":           "481",
+    "CNews":            "226",
+    "TF1 Séries Films": "1404",
+    "L'Équipe":         "1401",
+    "6ter":             "1403",
+    "RMC Story":        "1402",
+    "RMC Découverte":   "1400",
+    "LCI":              "112",
+    "France Info":      "2111",
+    "Canal+ Cinéma":    "33",
+    "Canal+ Séries":    "1563",
+    "Paris Première":   "30",
+    "Comédie+":         "31",
+    "Série Club":       "32",
+    "TCM Cinéma":       "140",
+    "OCS City":         "1730",
+    "OCS Géants":       "1731",
+    "Ciné+ Premier":    "46",
+    "Ciné+ Classic":    "103",
+}
 
-# Cache des IDs de chaînes (chargé au démarrage)
-_channels_cache = {}
-
-def load_channels():
-    """Charge la liste des chaînes depuis epg.best et filtre sur la France"""
-    global _channels_cache
-    try:
-        resp = requests.get(f"{EPG_BASE}/channels", timeout=15)
-        data = resp.json()
-        # data est un dict pays -> liste de chaînes
-        # On cherche la France
-        fr_channels = data.get("France", data.get("fr", []))
-        if not fr_channels:
-            # Parfois c'est une liste plate avec un champ country
-            all_ch = data if isinstance(data, list) else []
-            fr_channels = [c for c in all_ch if c.get("country", "").lower() in ("fr", "france")]
-        
-        for ch in fr_channels:
-            tvg_id = ch.get("tvg_id") or ch.get("id") or ""
-            name = ch.get("name") or ch.get("channel_name") or ""
-            if tvg_id and name:
-                _channels_cache[name.lower()] = tvg_id
-        return True
-    except Exception as e:
-        print(f"Erreur chargement chaînes: {e}")
-        return False
+def get_telerama_programmes(id_chaines, date_str):
+    """Appel l'API Télérama et retourne les programmes"""
+    # Paramètres publics de l'API Télérama (mobile app)
+    API_KEY = "apitel-5304b49c90511"
+    
+    # Signature HMAC-SHA1 (connue publiquement via reverse engineering)
+    import hmac
+    params_str = f"api_cle={API_KEY}&dates={date_str}&id_chaines={id_chaines}&nb_par_page=100"
+    secret = "3d9882822f5b8e342bc48e7f5ef2fa65"
+    signature = hmac.new(secret.encode(), params_str.encode(), hashlib.sha1).hexdigest()
+    
+    url = (
+        f"https://api.telerama.fr/v1/programmes/telechargement"
+        f"?api_cle={API_KEY}&dates={date_str}&id_chaines={id_chaines}"
+        f"&nb_par_page=100&appareil=android_tablette&api_signature={signature}"
+    )
+    
+    headers = {
+        "User-Agent": "Telerama/6.0 (Android; Mobile)",
+        "Accept": "application/json"
+    }
+    
+    resp = requests.get(url, headers=headers, timeout=15)
+    return resp.json()
 
 @app.route("/")
 def index():
-    return jsonify({"status": "Steven EPG proxy OK", "chaines_cachees": len(_channels_cache)})
+    return jsonify({"status": "Steven EPG proxy OK — source: Télérama"})
 
-@app.route("/debug/channels")
-def debug_channels():
-    """Retourne les données brutes de l'API epg.best pour debug"""
-    try:
-        resp = requests.get(f"{EPG_BASE}/channels", timeout=15)
-        return jsonify(resp.json())
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@app.route("/debug/programmes")
-def debug_programmes():
-    """Test brut de l'API programmes"""
+@app.route("/debug")
+def debug():
+    """Test direct API Télérama"""
     try:
         date = request.args.get("date", datetime.now().strftime("%Y-%m-%d"))
-        channel = request.args.get("channel", "TF1.fr")
-        resp = requests.get(
-            f"{EPG_BASE}/programmes",
-            params={"date": date, "channels[]": channel, "per_page": 5},
-            timeout=15
-        )
-        return jsonify(resp.json())
+        data = get_telerama_programmes("192", date)  # TF1 seulement
+        return jsonify({"raw": data})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -69,99 +90,95 @@ def programmes():
     chaines_param = request.args.get("chaines", "")
     categorie = request.args.get("categorie", "").lower()
 
-    # Mapping nom FR → IDs epg.best (IDs confirmés)
-    CHAINES_MAP = {
-        "TF1":              "TF1.fr",
-        "France 2":         "France2.fr",
-        "France 3":         "France3.fr",
-        "Canal+":           "CanalPlus.fr",
-        "France 5":         "France5.fr",
-        "M6":               "M6.fr",
-        "Arte":             "Arte.fr",
-        "C8":               "C8.fr",
-        "W9":               "W9.fr",
-        "TMC":              "TMC.fr",
-        "TFX":              "TFX.fr",
-        "France 4":         "France4.fr",
-        "CStar":            "CStar.fr",
-        "Gulli":            "Gulli.fr",
-        "BFM TV":           "BFMTV.fr",
-        "CNews":            "CNews.fr",
-        "TF1 Séries Films": "TF1SeriesFilms.fr",
-        "RMC Story":        "RMCStory.fr",
-        "RMC Découverte":   "RMCDecouverte.fr",
-        "L'Équipe":         "LEquipe.fr",
-        "6ter":             "6ter.fr",
-        "France 24":        "France24.fr",
-        "TV5 Monde":        "TV5Monde.fr",
-        "Paris Première":   "ParisPremiere.fr",
-        "OCS":              "OCS.fr",
-        "TCM Cinéma":       "TCMCinema.fr",
-        "Ciné+ Premier":    "CinePlusPremier.fr",
-        "Ciné+ Classic":    "CinePlusClassic.fr",
-        "Canal+ Cinéma":    "CanalPlusCinema.fr",
-        "Canal+ Séries":    "CanalPlusSeries.fr",
-        "Comédie+":         "ComediePlus.fr",
-        "Disney Channel":   "DisneyChannel.fr",
-    }
-
+    # Sélection des IDs
     if chaines_param:
         noms = [c.strip() for c in chaines_param.split(",")]
-        chaines_ids = [CHAINES_MAP[n] for n in noms if n in CHAINES_MAP]
+        ids = [CHAINES_TELERAMA[n] for n in noms if n in CHAINES_TELERAMA]
+    elif categorie == "film":
+        # Chaînes cinéma prioritaires
+        ids = [CHAINES_TELERAMA[n] for n in [
+            "TF1", "France 2", "M6", "Arte", "Canal+",
+            "TCM Cinéma", "Ciné+ Premier", "Ciné+ Classic",
+            "Canal+ Cinéma", "TF1 Séries Films"
+        ]]
     else:
-        if categorie == "film":
-            chaines_ids = [
-                "TF1.fr", "France2.fr", "M6.fr", "Arte.fr", "Canal+.fr",
-                "TCMCinema.fr", "CinePlusPremier.fr", "CinePlusClassic.fr",
-                "OCS.fr", "TF1SeriesFilms.fr", "CanalPlusCinema.fr"
-            ]
-        else:
-            chaines_ids = [
-                "TF1.fr", "France2.fr", "France3.fr", "M6.fr", "Arte.fr",
-                "Canal+.fr", "C8.fr", "W9.fr", "TMC.fr", "France5.fr"
-            ]
+        # Grandes chaînes par défaut
+        ids = [CHAINES_TELERAMA[n] for n in [
+            "TF1", "France 2", "France 3", "M6", "Arte",
+            "Canal+", "C8", "W9", "TMC", "France 5"
+        ]]
 
-    # Appel epg.best — un channel à la fois pour éviter les bugs de paramètres multiples
+    if not ids:
+        return jsonify({"date": date, "programmes": {}})
+
+    # Appel Télérama (toutes les chaînes en une requête)
+    try:
+        id_chaines = ",".join(ids)
+        data = get_telerama_programmes(id_chaines, date)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    # Parser la réponse
     resultats = {}
-    for cid in chaines_ids[:10]:  # max 10 chaînes
-        try:
-            resp = requests.get(
-                f"{EPG_BASE}/programmes",
-                params={"date": date, "channels[]": cid, "per_page": 20},
-                timeout=10
-            )
-            data = resp.json()
-            programmes_data = data.get("data", {})
-            
-            for chaine_id, emissions in programmes_data.items():
-                nom_chaine = next((k for k, v in CHAINES_MAP.items() if v == chaine_id), chaine_id)
-                filtrees = []
-                for em in emissions:
-                    cat = (em.get("category") or "").lower()
-                    if categorie == "film" and "film" not in cat and "movie" not in cat and "cinema" not in cat:
-                        continue
-                    filtrees.append({
-                        "titre":     em.get("title", ""),
-                        "debut":     em.get("start_utc"),
-                        "fin":       em.get("stop_utc"),
-                        "desc":      em.get("desc", ""),
-                        "categorie": em.get("category", ""),
-                    })
-                if filtrees:
-                    resultats[nom_chaine] = filtrees
-        except Exception as e:
-            print(f"Erreur pour {cid}: {e}")
+    emissions_raw = data.get("donnees", data.get("data", []))
+    if isinstance(emissions_raw, dict):
+        emissions_raw = emissions_raw.get("programmes", [])
+
+    # Mapping ID → nom
+    id_to_name = {v: k for k, v in CHAINES_TELERAMA.items()}
+
+    for em in emissions_raw:
+        chaine_id = str(em.get("Id_Chaine", em.get("chaine", {}).get("id", "")))
+        nom_chaine = id_to_name.get(chaine_id, f"Chaîne {chaine_id}")
+        
+        # Filtrer par catégorie si demandé
+        cat = (em.get("Rubrique_Libelle") or em.get("genre") or em.get("cat") or "").lower()
+        if categorie == "film" and "film" not in cat and "téléfilm" not in cat and "cinéma" not in cat:
             continue
+
+        # Horaires
+        debut_str = em.get("Date_Debut") or em.get("start") or ""
+        fin_str = em.get("Date_Fin") or em.get("end") or ""
+        
+        # Convertir en timestamp UTC si c'est une string
+        debut_ts = None
+        fin_ts = None
+        if isinstance(debut_str, str) and debut_str:
+            try:
+                from datetime import timezone
+                dt = datetime.strptime(debut_str[:19], "%Y-%m-%d %H:%M:%S")
+                debut_ts = int(dt.replace(tzinfo=timezone.utc).timestamp()) - 3600  # UTC+1
+            except: pass
+        elif isinstance(debut_str, int):
+            debut_ts = debut_str
+            
+        if isinstance(fin_str, str) and fin_str:
+            try:
+                from datetime import timezone
+                dt = datetime.strptime(fin_str[:19], "%Y-%m-%d %H:%M:%S")
+                fin_ts = int(dt.replace(tzinfo=timezone.utc).timestamp()) - 3600
+            except: pass
+        elif isinstance(fin_str, int):
+            fin_ts = fin_str
+
+        entry = {
+            "titre":     em.get("Titre") or em.get("name") or em.get("titre") or "",
+            "debut":     debut_ts,
+            "fin":       fin_ts,
+            "debut_str": debut_str,
+            "desc":      em.get("resume_court") or em.get("desc") or "",
+            "categorie": em.get("Rubrique_Libelle") or cat,
+        }
+
+        if nom_chaine not in resultats:
+            resultats[nom_chaine] = []
+        resultats[nom_chaine].append(entry)
 
     return jsonify({"date": date, "programmes": resultats})
 
 @app.route("/chaines")
 def chaines():
-    return jsonify({"chaines": list({
-        "TF1", "France 2", "France 3", "Canal+", "M6", "Arte",
-        "C8", "W9", "TMC", "France 5", "OCS", "TCM Cinéma",
-        "Ciné+ Premier", "Ciné+ Classic", "Canal+ Cinéma"
-    })})
+    return jsonify({"chaines": sorted(CHAINES_TELERAMA.keys())})
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000)
